@@ -1,87 +1,227 @@
-const express = require('express'), fs = require('fs');
-const app = express(); app.use(express.json());
-const DB = process.env.DB_FILE || 'db.json';
-const db = fs.existsSync(DB) ? JSON.parse(fs.readFileSync(DB)) : { users: [], meetings: [], requests: [] };
-const save = () => fs.writeFileSync(DB, JSON.stringify(db, null, 2));
-const ADMIN_PASS = process.env.ADMIN_PASS || 'admin123';
-const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-const admin = (q, s, n) => q.headers['x-admin'] === ADMIN_PASS ? n() : s.status(401).json({ error: 'غير مصرح' });
-const now = () => new Date().toISOString();
+const express = require('express'), path = require('path'), crypto = require('crypto');
+const { Pool } = require('pg');
 
+if (!process.env.DATABASE_URL) { console.error('DATABASE_URL غير مضبوط: أضفه في Environment'); process.exit(1); }
+const ADMIN_PASS = process.env.ADMIN_PASS || 'admin123';
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.PGSSL === 'off' ? false : { rejectUnauthorized: false }, max: 5 });
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '100kb' }));
+app.use((q, s, n) => { s.set('X-Content-Type-Options', 'nosniff'); n(); });
+
+// ---------- أدوات ----------
+const rows = async (t, p) => (await pool.query(t, p)).rows;
+const one = async (t, p) => (await rows(t, p))[0];
+const uid = () => Date.now().toString(36) + crypto.randomBytes(3).toString('hex');
+const note = m => pool.query('insert into activity(message) values($1)', [m]).catch(() => {});
+const h = fn => (q, s) => fn(q, s).catch(e => { console.error(e); s.status(500).json({ error: 'خطأ في الخادم' }); });
+const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+const admin = (q, s, n) => safeEq(q.headers['x-admin'] || '', ADMIN_PASS) ? n() : s.status(401).json({ error: 'غير مصرح' });
+
+const UCOLS = `id, name, phone, national_id as "nationalId", "position", unit, device_id as "deviceId", council, created_at as "createdAt"`;
+const MCOLS = `id, title, "date", location, created_at as "createdAt"`;
+const RCOLS = `r.id, r.user_id as "userId", r.meeting_id as "meetingId", r.status, r.biometric_verified as "biometricVerified", r.device_match as "deviceMatch", r.attendance, r.attend_method as "attendMethod", r.attend_at as "attendAt", r.created_at as "createdAt"`;
+const reqFull = (id) => one(`select ${RCOLS} from requests r where r.id=$1`, [id]);
+
+async function init() {
+  await pool.query(`
+    create table if not exists users(
+      id text primary key, name text not null, phone text not null, national_id text not null unique,
+      "position" text not null, unit text not null, device_id text not null,
+      council text default 'مجلس المستقبل الجنوبي', created_at timestamptz default now());
+    create table if not exists meetings(
+      id text primary key, title text not null, "date" text default '', location text default '', created_at timestamptz default now());
+    create table if not exists requests(
+      id text primary key,
+      user_id text not null references users(id) on delete cascade,
+      meeting_id text not null references meetings(id) on delete cascade,
+      status text not null default 'pending',
+      biometric_verified boolean default true, device_match boolean default true,
+      attendance text, attend_method text, attend_at timestamptz,
+      created_at timestamptz default now(), unique(user_id, meeting_id));
+    create table if not exists activity(id serial primary key, message text not null, created_at timestamptz default now());
+    create index if not exists idx_req_meeting on requests(meeting_id);
+    create index if not exists idx_req_user on requests(user_id);`);
+}
+
+// ---------- الصفحة والدخول ----------
+app.use('/panel', express.static(path.join(__dirname, 'public')));
 app.get('/', (q, s) => s.send('Council API OK'));
-app.post('/admin/login', (q, s) => q.body.password === ADMIN_PASS ? s.json({ ok: true }) : s.status(401).json({ error: 'كلمة المرور خاطئة' }));
+
+const tries = new Map();
+app.post('/admin/login', (q, s) => {
+  const k = q.ip, t = tries.get(k) || { n: 0, at: Date.now() };
+  if (Date.now() - t.at > 600000) { t.n = 0; t.at = Date.now(); }
+  if (t.n >= 10) return s.status(429).json({ error: 'محاولات كثيرة، حاول بعد دقائق' });
+  if (safeEq((q.body || {}).password || '', ADMIN_PASS)) { tries.delete(k); return s.json({ ok: true }); }
+  t.n++; tries.set(k, t); s.status(401).json({ error: 'كلمة المرور خاطئة' });
+});
 
 // ---------- الأعضاء ----------
-app.post('/register', (q, s) => {
-  const { name, phone, nationalId, position, unit, deviceId } = q.body;
+app.post('/register', h(async (q, s) => {
+  const { name, phone, nationalId, position, unit, deviceId } = q.body || {};
   if (![name, phone, nationalId, position, unit, deviceId].every(Boolean)) return s.status(400).json({ error: 'أكمل جميع الحقول' });
-  if (db.users.find(x => x.nationalId === nationalId)) return s.status(409).json({ error: 'الهوية مسجلة مسبقًا' });
-  const u = { id: uid(), name, phone, nationalId, position, unit, deviceId, council: 'مجلس المستقبل الجنوبي', createdAt: now() };
-  db.users.push(u); save(); s.json(u);
-});
-app.get('/me/:id', (q, s) => { const u = db.users.find(x => x.id === q.params.id); u ? s.json(u) : s.status(404).json({ error: 'غير موجود' }); });
-app.get('/members', admin, (q, s) => s.json(db.users));
+  try {
+    const u = await one(`insert into users(id,name,phone,national_id,"position",unit,device_id) values($1,$2,$3,$4,$5,$6,$7) returning ${UCOLS}`,
+      [uid(), name, phone, nationalId, position, unit, deviceId]);
+    note(`تسجيل عضو جديد: ${name} — ${unit}`);
+    s.json(u);
+  } catch (e) { if (e.code === '23505') return s.status(409).json({ error: 'الهوية مسجلة مسبقًا' }); throw e; }
+}));
+app.get('/me/:id', h(async (q, s) => {
+  const u = await one(`select ${UCOLS} from users where id=$1`, [q.params.id]);
+  u ? s.json(u) : s.status(404).json({ error: 'غير موجود' });
+}));
+app.get('/members', admin, h(async (q, s) => s.json(await rows(`
+  select u.id, u.name, u.phone, u.national_id as "nationalId", u."position", u.unit, u.created_at as "createdAt",
+    (select count(*) from requests r where r.user_id=u.id)::int as meetings,
+    (select count(*) from requests r where r.user_id=u.id and r.attendance='confirmed')::int as attended
+  from users u order by u.created_at desc`))));
+app.patch('/members/:id', admin, h(async (q, s) => {
+  const { name, phone, position, unit } = q.body || {};
+  if (![name, phone, position, unit].every(Boolean)) return s.status(400).json({ error: 'أكمل جميع الحقول' });
+  const u = await one(`update users set name=$2, phone=$3, "position"=$4, unit=$5 where id=$1 returning ${UCOLS}`, [q.params.id, name, phone, position, unit]);
+  if (!u) return s.status(404).json({ error: 'غير موجود' });
+  note(`تعديل بيانات العضو: ${name}`); s.json(u);
+}));
+app.delete('/members/:id', admin, h(async (q, s) => {
+  const u = await one('delete from users where id=$1 returning name', [q.params.id]);
+  if (!u) return s.status(404).json({ error: 'غير موجود' });
+  note(`حذف العضو: ${u.name}`); s.json({ ok: true });
+}));
 
 // ---------- الاجتماعات ----------
-app.get('/meetings', (q, s) => s.json(db.meetings));
-app.post('/meetings', admin, (q, s) => {
-  if (!q.body.title) return s.status(400).json({ error: 'العنوان مطلوب' });
-  const m = { id: uid(), title: q.body.title, date: q.body.date || '', location: q.body.location || '' };
-  db.meetings.push(m); save(); s.json(m);
-});
+app.get('/meetings', h(async (q, s) => s.json(await rows(`select ${MCOLS} from meetings order by created_at desc`))));
+app.get('/admin/meetings', admin, h(async (q, s) => s.json(await rows(`
+  select m.id, m.title, m."date", m.location, m.created_at as "createdAt",
+    count(r.id)::int as requests,
+    count(*) filter (where r.status='approved')::int as approved,
+    count(*) filter (where r.attendance='confirmed')::int as attended
+  from meetings m left join requests r on r.meeting_id=m.id group by m.id order by m.created_at desc`))));
+app.post('/meetings', admin, h(async (q, s) => {
+  const { title, date, location } = q.body || {};
+  if (!title) return s.status(400).json({ error: 'العنوان مطلوب' });
+  const m = await one(`insert into meetings(id,title,"date",location) values($1,$2,$3,$4) returning ${MCOLS}`, [uid(), title, date || '', location || '']);
+  note(`إنشاء اجتماع: ${title}`); s.json(m);
+}));
+app.put('/meetings/:id', admin, h(async (q, s) => {
+  const { title, date, location } = q.body || {};
+  if (!title) return s.status(400).json({ error: 'العنوان مطلوب' });
+  const m = await one(`update meetings set title=$2, "date"=$3, location=$4 where id=$1 returning ${MCOLS}`, [q.params.id, title, date || '', location || '']);
+  if (!m) return s.status(404).json({ error: 'غير موجود' });
+  note(`تعديل اجتماع: ${title}`); s.json(m);
+}));
+app.delete('/meetings/:id', admin, h(async (q, s) => {
+  const m = await one('delete from meetings where id=$1 returning title', [q.params.id]);
+  if (!m) return s.status(404).json({ error: 'غير موجود' });
+  note(`حذف اجتماع: ${m.title}`); s.json({ ok: true });
+}));
 
-// ---------- طلب الانضمام ----------
-app.post('/join', (q, s) => {
-  const { userId, meetingId, biometricVerified, deviceId } = q.body;
-  const u = db.users.find(x => x.id === userId);
-  if (!u || !db.meetings.find(m => m.id === meetingId)) return s.status(404).json({ error: 'غير موجود' });
+// ---------- الانضمام ----------
+app.post('/join', h(async (q, s) => {
+  const { userId, meetingId, biometricVerified, deviceId } = q.body || {};
+  const u = await one('select * from users where id=$1', [userId]);
+  const m = await one('select * from meetings where id=$1', [meetingId]);
+  if (!u || !m) return s.status(404).json({ error: 'غير موجود' });
   if (!biometricVerified) return s.status(400).json({ error: 'لم يتم التحقق بالبصمة' });
-  if (db.requests.find(x => x.userId === userId && x.meetingId === meetingId)) return s.status(409).json({ error: 'الطلب موجود مسبقًا' });
-  const r = { id: uid(), userId, meetingId, status: 'pending', biometricVerified: true, deviceMatch: u.deviceId === deviceId, attendance: null, attendMethod: null, createdAt: now() };
-  db.requests.push(r); save(); s.json(r);
-});
-app.get('/my/:userId', (q, s) => s.json(db.requests.filter(r => r.userId === q.params.userId)));
+  try {
+    const r = await one('insert into requests(id,user_id,meeting_id,device_match) values($1,$2,$3,$4) returning id', [uid(), userId, meetingId, u.device_id === deviceId]);
+    note(`طلب انضمام: ${u.name} — ${m.title}`);
+    s.json(await reqFull(r.id));
+  } catch (e) { if (e.code === '23505') return s.status(409).json({ error: 'الطلب موجود مسبقًا' }); throw e; }
+}));
+app.get('/my/:userId', h(async (q, s) => s.json(await rows(`select ${RCOLS} from requests r where r.user_id=$1 order by r.created_at desc`, [q.params.userId]))));
 
-app.get('/requests', admin, (q, s) => s.json(db.requests
-  .filter(r => !q.query.meetingId || r.meetingId === q.query.meetingId)
-  .map(r => ({ ...r, user: db.users.find(u => u.id === r.userId), meeting: db.meetings.find(m => m.id === r.meetingId) }))));
+app.get('/requests', admin, h(async (q, s) => s.json(await rows(`
+  select ${RCOLS},
+    json_build_object('id',u.id,'name',u.name,'phone',u.phone,'nationalId',u.national_id,'position',u."position",'unit',u.unit) as "user",
+    json_build_object('id',m.id,'title',m.title,'date',m."date",'location',m.location) as meeting
+  from requests r join users u on u.id=r.user_id join meetings m on m.id=r.meeting_id
+  where ($1::text is null or r.meeting_id=$1) order by r.created_at desc`, [q.query.meetingId || null]))));
 
-app.post('/requests/:id/decision', admin, (q, s) => {
-  const r = db.requests.find(x => x.id === q.params.id);
+const info = id => one(`select u.name, m.title from requests r join users u on u.id=r.user_id join meetings m on m.id=r.meeting_id where r.id=$1`, [id]);
+
+app.post('/requests/:id/decision', admin, h(async (q, s) => {
+  const st = (q.body || {}).status;
+  if (!['approved', 'rejected'].includes(st)) return s.status(400).json({ error: 'قرار غير صالح' });
+  const r = await one('update requests set status=$2 where id=$1 returning id', [q.params.id, st]);
   if (!r) return s.status(404).json({ error: 'غير موجود' });
-  if (!['approved', 'rejected'].includes(q.body.status)) return s.status(400).json({ error: 'قرار غير صالح' });
-  r.status = q.body.status; save(); s.json(r);
-});
+  const i = await info(r.id); note(`${st === 'approved' ? 'قبول' : 'رفض'} طلب ${i.name} — ${i.title}`);
+  s.json(await reqFull(r.id));
+}));
 
 // ---------- الحضور ----------
-// العضو يسجل حضوره بالبصمة (يحتاج تأكيد المدير)
-app.post('/checkin', (q, s) => {
-  const { userId, meetingId, biometricVerified, deviceId } = q.body;
-  const r = db.requests.find(x => x.userId === userId && x.meetingId === meetingId);
-  const u = db.users.find(x => x.id === userId);
+app.post('/checkin', h(async (q, s) => {
+  const { userId, meetingId, biometricVerified, deviceId } = q.body || {};
+  const r = await one(`select r.id, r.status, r.attendance, u.device_id, u.name, m.title from requests r join users u on u.id=r.user_id join meetings m on m.id=r.meeting_id where r.user_id=$1 and r.meeting_id=$2`, [userId, meetingId]);
   if (!r || r.status !== 'approved') return s.status(400).json({ error: 'طلبك غير مقبول بعد' });
   if (!biometricVerified) return s.status(400).json({ error: 'لم يتم التحقق بالبصمة' });
-  if (r.attendance === 'confirmed') return s.json(r);
-  r.attendance = 'checked'; r.attendMethod = 'fingerprint'; r.deviceMatch = u.deviceId === deviceId; r.attendAt = now();
-  save(); s.json(r);
-});
-// المدير يمسح QR العضو فيتأكد الحضور مباشرة
-app.post('/attendance/qr', admin, (q, s) => {
-  const memberId = String(q.body.code || '').replace('member:', '');
-  const u = db.users.find(x => x.id === memberId);
+  if (r.attendance !== 'confirmed') {
+    await pool.query(`update requests set attendance='checked', attend_method='fingerprint', device_match=$2, attend_at=now() where id=$1`, [r.id, r.device_id === deviceId]);
+    note(`حضور بالبصمة (بانتظار التأكيد): ${r.name} — ${r.title}`);
+  }
+  s.json(await reqFull(r.id));
+}));
+app.post('/attendance/qr', admin, h(async (q, s) => {
+  const memberId = String((q.body || {}).code || '').replace('member:', '');
+  const u = await one('select id, name from users where id=$1', [memberId]);
   if (!u) return s.status(404).json({ error: 'رمز غير معروف' });
-  const r = db.requests.find(x => x.userId === memberId && x.meetingId === q.body.meetingId);
+  const r = await one(`select r.id, r.status, m.title from requests r join meetings m on m.id=r.meeting_id where r.user_id=$1 and r.meeting_id=$2`, [memberId, (q.body || {}).meetingId]);
   if (!r || r.status !== 'approved') return s.status(400).json({ error: `${u.name} غير مقبول في هذا الاجتماع` });
-  r.attendance = 'confirmed'; r.attendMethod = 'qr'; r.attendAt = now(); save();
+  await pool.query(`update requests set attendance='confirmed', attend_method='qr', attend_at=now() where id=$1`, [r.id]);
+  note(`تأكيد حضور بالـ QR: ${u.name} — ${r.title}`);
   s.json({ ok: true, name: u.name });
-});
-// المدير يؤكد/يلغي الحضور يدويًا
-app.post('/requests/:id/attendance', admin, (q, s) => {
-  const r = db.requests.find(x => x.id === q.params.id);
+}));
+app.post('/requests/:id/attendance', admin, h(async (q, s) => {
+  const on = !!(q.body || {}).confirmed;
+  const r = await one(on
+    ? `update requests set attendance='confirmed', attend_method=coalesce(attend_method,'manual'), attend_at=now() where id=$1 returning id`
+    : `update requests set attendance=null, attend_method=null, attend_at=null where id=$1 returning id`, [q.params.id]);
   if (!r) return s.status(404).json({ error: 'غير موجود' });
-  if (q.body.confirmed) { r.attendance = 'confirmed'; r.attendMethod = r.attendMethod || 'manual'; r.attendAt = now(); }
-  else { r.attendance = null; r.attendMethod = null; }
-  save(); s.json(r);
-});
+  const i = await info(r.id); note(`${on ? 'تأكيد حضور' : 'إلغاء حضور'}: ${i.name} — ${i.title}`);
+  s.json(await reqFull(r.id));
+}));
 
-app.listen(process.env.PORT || 3000, () => console.log('API running'));
+// ---------- لوحة التحكم: إحصاءات ونشاط ----------
+app.get('/admin/stats', admin, h(async (q, s) => {
+  const [totals, perMeeting, units, daily, activity] = await Promise.all([
+    one(`select (select count(*) from users)::int as members, (select count(*) from meetings)::int as meetings,
+      (select count(*) from requests where status='pending')::int as pending,
+      (select count(*) from requests where status='approved')::int as approved,
+      (select count(*) from requests where attendance='confirmed')::int as attended,
+      (select count(*) from requests where attendance='checked')::int as awaiting,
+      (select count(*) from requests where device_match=false)::int as mismatches`),
+    rows(`select * from (select m.id, m.title, count(r.id)::int as requests,
+        count(*) filter (where r.status='approved')::int as approved,
+        count(*) filter (where r.attendance='confirmed')::int as attended, m.created_at
+      from meetings m left join requests r on r.meeting_id=m.id group by m.id order by m.created_at desc limit 8) x order by created_at`),
+    rows(`select unit, count(*)::int as n from users group by unit order by n desc limit 8`),
+    rows(`select to_char(d,'MM-DD') as day, coalesce(c.n,0)::int as n
+      from generate_series(current_date-13, current_date, '1 day') d
+      left join (select created_at::date as dd, count(*) as n from users group by 1) c on c.dd=d::date order by d`),
+    rows(`select message, created_at as "at" from activity order by id desc limit 12`),
+  ]);
+  s.json({ totals, perMeeting, units, daily, activity });
+}));
+app.get('/admin/activity', admin, h(async (q, s) => s.json(await rows(`select message, created_at as "at" from activity order by id desc limit 150`))));
+
+// ---------- التصدير (CSV يفتح في Excel) ----------
+const cell = v => { v = String(v ?? ''); if (/^[=+\-@]/.test(v) && !/^[+-]?\d[\d\s-]*$/.test(v)) v = "'" + v; return `"${v.replace(/"/g, '""')}"`; };
+const csv = (head, data) => '\uFEFF' + [head, ...data].map(r => r.map(cell).join(',')).join('\r\n');
+const send = (s, name, body) => { s.set('Content-Type', 'text/csv; charset=utf-8'); s.set('Content-Disposition', `attachment; filename="${name}"`); s.send(body); };
+const stAr = { pending: 'قيد المراجعة', approved: 'مقبول', rejected: 'مرفوض' };
+const atAr = { checked: 'بانتظار التأكيد', confirmed: 'حضر' };
+
+app.get('/export/members.csv', admin, h(async (q, s) => {
+  const d = await rows(`select name, phone, national_id, "position", unit, created_at from users order by created_at`);
+  send(s, 'members.csv', csv(['الاسم', 'الجوال', 'الهوية', 'الصفة', 'الجهة', 'تاريخ التسجيل'], d.map(u => [u.name, u.phone, u.national_id, u.position, u.unit, new Date(u.created_at).toISOString().slice(0, 10)])));
+}));
+app.get('/export/meeting/:id.csv', admin, h(async (q, s) => {
+  const d = await rows(`select u.name, u.phone, u.national_id, u."position", u.unit, r.status, r.attendance, r.attend_method, r.device_match
+    from requests r join users u on u.id=r.user_id where r.meeting_id=$1 order by u.name`, [q.params.id]);
+  send(s, 'attendance.csv', csv(['الاسم', 'الجوال', 'الهوية', 'الصفة', 'الجهة', 'الحالة', 'الحضور', 'طريقة التأكيد', 'الجهاز مطابق'],
+    d.map(r => [r.name, r.phone, r.national_id, r.position, r.unit, stAr[r.status], atAr[r.attendance] || 'لم يحضر', r.attend_method || '', r.device_match ? 'نعم' : 'لا'])));
+}));
+
+init().then(() => app.listen(process.env.PORT || 3000, () => console.log('API running')))
+  .catch(e => { console.error('فشل تجهيز قاعدة البيانات:', e.message); process.exit(1); });

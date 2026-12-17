@@ -156,7 +156,7 @@ async function vHome() {
   <div class="grid g4">
     ${card('الأعضاء', t.members, '#D4AF37', '#members')}${card('الاجتماعات', t.meetings, '#4A90D9', '#meetings')}
     ${card('طلبات بانتظار القرار', t.pending, '#E0A030', '#requests')}${card('بانتظار تأكيد الحضور', t.awaiting, '#E0A030', '#requests')}
-    ${card('حضور مؤكد', t.attended, '#3FB27F', '#requests')}${card('تنبيهات أجهزة مختلفة', t.mismatches, t.mismatches ? '#E05555' : '#3FB27F', '#requests')}
+    ${card('حضور مؤكد', t.attended, '#3FB27F', '#requests')}${card('تنبيهات أجهزة مختلفة', t.mismatches, t.mismatches ? '#E05555' : '#3FB27F', '#requests')}${card('طلبات ربط جهاز جديد', t.devicePending, t.devicePending ? '#E0A030' : '#3FB27F', '#members')}
   </div><br>
   <div class="grid g2">
     <div class="card"><h3>الاجتماعات الأخيرة</h3>${s.perMeeting.length ? s.perMeeting.map(m => `<div class="mrow"><div class="ml"><a href="#meeting/${m.id}">${esc(m.title)}</a><small>${m.requests} طلب · ${m.approved} مقبول · ${m.attended} حضر</small></div>
@@ -176,8 +176,8 @@ async function vMembers() {
   const draw = () => {
     const k = $('#q').value.trim().toLowerCase(), f = list.filter(u => [u.name, u.phone, u.nationalId, u.unit, u.position].join(' ').toLowerCase().includes(k));
     $('#tb').innerHTML = '<tr><th>الاسم</th><th>الجوال</th><th>الهوية</th><th>الصفة</th><th>الجهة</th><th>سُجّل في</th><th>الحضور</th><th>إجراءات</th></tr>' +
-      f.map(u => `<tr><td><b>${esc(u.name)}</b></td><td>${esc(u.phone)}</td><td>${esc(u.nationalId)}</td><td>${esc(u.position)}</td><td>${esc(u.unit)}</td><td>${fmt(u.createdAt)}</td><td>${u.attended} / ${u.meetings}</td>
-      <td><div class="act"><button class="btn sm ghost" data-a="edit-member" data-id="${u.id}">تعديل</button><button class="btn sm red" data-a="del-member" data-id="${u.id}">حذف</button></div></td></tr>`).join('');
+      f.map(u => `<tr><td><b>${esc(u.name)}</b>${u.pendingDevice ? '<br>' + chip('طلب ربط جهاز جديد', 'warn') : ''}</td><td>${esc(u.phone)}</td><td>${esc(u.nationalId)}</td><td>${esc(u.position)}</td><td>${esc(u.unit)}</td><td>${fmt(u.createdAt)}</td><td>${u.attended} / ${u.meetings}</td>
+      <td><div class="act">${u.pendingDevice ? `<button class="btn sm grn" data-a="dev-ok" data-id="${u.id}">اعتماد الجهاز</button><button class="btn sm red" data-a="dev-no" data-id="${u.id}">رفض الجهاز</button>` : ''}<button class="btn sm ghost" data-a="edit-member" data-id="${u.id}">تعديل</button><button class="btn sm red" data-a="del-member" data-id="${u.id}">حذف</button></div></td></tr>`).join('');
     $('#cnt').textContent = `${f.length} من ${list.length} عضو`;
   };
   $('#q').oninput = draw; draw();
@@ -247,6 +247,8 @@ document.addEventListener('click', async e => {
   else if (a === 'del-meeting') { if (confirm('حذف الاجتماع وكل طلباته نهائيًا؟')) run(() => api('DELETE', '/meetings/' + id), 'تم الحذف'); }
   else if (a === 'edit-member') { const u = CACHE.members.find(x => x.id === id); modal('تعديل بيانات العضو', [['name', 'الاسم'], ['phone', 'الجوال'], ['position', 'الصفة'], ['unit', 'الجهة']], u, d => api('PATCH', '/members/' + id, d)); }
   else if (a === 'edit-meeting') { const m = CACHE.meetings.find(x => x.id === id); modal('تعديل الاجتماع', [['title', 'العنوان'], ['date', 'التاريخ والوقت'], ['location', 'المكان']], m, d => api('PUT', '/meetings/' + id, d)); }
+  else if (a === 'dev-ok') run(() => api('POST', `/members/${id}/approve-device`), 'تم اعتماد الجهاز');
+  else if (a === 'dev-no') run(() => api('POST', `/members/${id}/reject-device`), 'تم رفض الطلب');
   else if (a === 'exp-members') download('/export/members.csv', 'members.csv');
   else if (a === 'exp-meeting') download(`/export/meeting/${id}.csv`, 'attendance.csv');
   else if (a === 'print') window.print();
